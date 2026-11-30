@@ -6,6 +6,7 @@ on:
 
 env:
   GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+  # GOTOOLCHAIN: auto   # 覆盖 runner 
 
 jobs:
   build:
@@ -49,7 +50,7 @@ jobs:
       - name: Setup go
         uses: actions/setup-go@main
         with:
-          go-version: "1.26"
+          go-version: "1.27"
           cache: true
           cache-dependency-path: ./gopeed_source/go.sum
 
