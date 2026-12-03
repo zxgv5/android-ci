@@ -1,0 +1,128 @@
+name: build-apk-musicfree
+ 
+on:
+  workflow_dispatch:
+  workflow_call:
+    # 注意：被 workflow_call 调用时，调用方必须声明 secrets: inherit，
+    # 否则下面的 KEYSTORE_BASE64 等 secrets 在本工作流内为空，
+    # MusicFree 没有 debug 签名兜底，构建会在配置阶段直接失败
+ 
+env:
+  GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
+ 
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions: write-all
+    steps:
+      - name: Clean runner environment
+        run: |
+          rm -rf ~/.gradle/caches/
+          rm -rf ~/.gradle/daemon/
+          rm -rf ~/.android/build-cache/
+          rm -rf .gradle
+ 
+      - name: Checkout source repo
+        uses: actions/checkout@main
+        with:
+          repository: maotoumao/MusicFree
+          ref: master
+          path: musicfree_source
+          fetch-depth: 0
+ 
+      - name: Checkout ci source repo
+        uses: actions/checkout@main
+        with:
+          path: ci_source
+ 
+      - name: Generate timestamp
+        run: |
+          echo "BUILD_DATE=$(TZ=UTC-8 date +"%y.%m.%d-%H.%M.%S")" >> $GITHUB_ENV
+ 
+      - name: Setup java
+        uses: actions/setup-java@main
+        with:
+          java-version: "17"
+          distribution: "temurin"
+          cache: "gradle"
+          cache-dependency-path: |
+            ./musicfree_source/android/*.gradle*
+            ./musicfree_source/android/**/gradle-wrapper.properties
+ 
+      # RN 项目官方 CI 用 Node 20，npm ci 安装依赖
+      - name: Setup node
+        uses: actions/setup-node@main
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: ./musicfree_source/package-lock.json
+ 
+      - name: Accept android sdk licenses
+        run: yes | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager --licenses
+ 
+      - name: Install dependencies
+        working-directory: ./musicfree_source
+        run: npm ci --prefer-offline --no-audit
+ 
+      # MusicFree 的 android/app/build.gradle 签名逻辑：
+      #   rootProject.file('keystore.properties') → 即 android/keystore.properties
+      #   字段：RELEASE_STORE_FILE / RELEASE_STORE_PASSWORD / RELEASE_KEY_ALIAS / RELEASE_KEY_PASSWORD
+      #   storeFile 用 file() 解析，基准是 android/app/，所以 keystore 必须放在
+      #   android/app/release.keystore，properties 里写相对文件名。
+      # 与 Gopeed 不同：keyAlias 从 properties 读取（可配置，无需改名 upload）；
+      # 且 release 签名块无 debug 兜底，secrets 缺失会直接构建失败。
+      - name: Decode and write keys
+        working-directory: ./musicfree_source
+        run: |
+          if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "::error::KEYSTORE_BASE64 为空！MusicFree 无 debug 签名兜底，构建会直接失败"
+            exit 1
+          fi
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > android/app/release.keystore
+          # heredoc 写值不带引号，避免引号被当成字面量写入 properties
+          cat > android/keystore.properties <<EOF
+          RELEASE_STORE_FILE=release.keystore
+          RELEASE_STORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS=${{ secrets.KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD=${{ secrets.KEY_ALIAS_PASSWORD }}
+          EOF
+          chmod 600 android/keystore.properties android/app/release.keystore
+          echo "--- keystore.properties keys (values masked) ---"
+          sed 's/=.*/=***/' android/keystore.properties
+ 
+      # RN 仓库 checkout 常丢失可执行位
+      - name: Make gradlew executable
+        run: chmod +x musicfree_source/android/gradlew
+ 
+      - name: Build release apk
+        # build.gradle 中 ABI splits 全开，会产出全部 ABI + universal，
+        # 发布时只取 arm64-v8a
+        working-directory: ./musicfree_source/android
+        run: ./gradlew assembleRelease --parallel --build-cache --configure-on-demand
+ 
+      - name: Rename apk file
+        working-directory: ./musicfree_source
+        run: |
+          mv "./android/app/build/outputs/apk/release/app-arm64-v8a-release.apk" \
+             "./android/app/build/outputs/apk/release/musicfree-${{ env.BUILD_DATE }}.apk"
+ 
+      # 构建后自检：证书若为 Android Debug 立即失败（正常应为你自己的证书）
+      - name: Verify apk signature
+        working-directory: ./musicfree_source
+        run: |
+          APK="./android/app/build/outputs/apk/release/musicfree-${{ env.BUILD_DATE }}.apk"
+          APKSIGNER=$(ls "$ANDROID_SDK_ROOT"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | tee cert.txt
+          if grep -q "CN=Android Debug" cert.txt; then
+            echo "::error::APK 使用的是 debug 签名！请检查签名相关 secrets"
+            exit 1
+          fi
+ 
+      - name: Erase keystore, encrypt package and create release
+        uses: ./ci_source/.github/actions/erase_aes256pac_release/
+        with:
+          # 文件路径为基于github.workspace的绝对路径
+          P12_KEYSTORE_PATH: "./musicfree_source/android/app/release.keystore ./musicfree_source/android/keystore.properties"
+          ZIP_AES256_PWD: ${{ secrets.ZIP_AES256_PWD }}
+          BUILD_ARTIFACT_PATH: "./musicfree_source/android/app/build/outputs/apk/release/musicfree-${{ env.BUILD_DATE }}.apk"
+          RELEASE_TAG_NAME: "${{ env.BUILD_DATE }}-musicfree"
