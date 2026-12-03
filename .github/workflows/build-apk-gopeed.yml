@@ -1,13 +1,15 @@
 name: build-apk-gopeed
-
+ 
 on:
   workflow_dispatch:
   workflow_call:
-
+    # 注意：被 workflow_call 调用时，调用方必须声明 secrets: inherit，
+    # 否则下面的 KEYSTORE_BASE64 等 secrets 在本工作流内为空，会静默回退 debug 签名
+ 
 env:
   GITHUB_TOKEN: ${{secrets.GITHUB_TOKEN}}
   # GOTOOLCHAIN: auto   # 覆盖 runner 
-
+ 
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -19,7 +21,7 @@ jobs:
           rm -rf ~/.gradle/daemon/
           rm -rf ~/.android/build-cache/
           rm -rf .gradle
-
+ 
       - name: Checkout source repo
         uses: actions/checkout@main
         with:
@@ -27,16 +29,16 @@ jobs:
           ref: main
           path: gopeed_source
           fetch-depth: 0
-
+ 
       - name: Checkout ci source repo
         uses: actions/checkout@main
         with:
           path: ci_source
-
+ 
       - name: Generate timestamp
         run: |
           echo "BUILD_DATE=$(TZ=UTC-8 date +"%y.%m.%d-%H.%M.%S")" >> $GITHUB_ENV
-
+ 
       - name: Setup java
         uses: actions/setup-java@main
         with:
@@ -46,37 +48,24 @@ jobs:
           cache-dependency-path: |
             ./gopeed_source/ui/flutter/android/*.gradle*
             ./gopeed_source/ui/flutter/android/**/gradle-wrapper.properties
-
+ 
       - name: Setup go
         uses: actions/setup-go@main
         with:
           go-version: "1.27"
           cache: true
           cache-dependency-path: ./gopeed_source/go.sum
-
+ 
       - name: Setup flutter
         uses: subosito/flutter-action@main
         with:
           channel: stable
           flutter-version: "3.41.6"
           cache: true
-
+ 
       - name: Accept android sdk licenses
         run: yes | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager --licenses
-
-      # 官方CI将签名写入 ui/flutter/android/app/upload-keystore.jks；
-      # key.properties 为Flutter标准签名配置写法，若gradle读取的文件名/字段
-      # 与此不同，以 ui/flutter/android/app/build.gradle 中的实际逻辑为准
-      - name: Decode and write keys
-        run: |
-          if [ ! -z "${{ secrets.KEYSTORE_BASE64 }}" ]; then
-            echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > gopeed_source/ui/flutter/android/app/upload-keystore.jks
-            echo storeFile='upload-keystore.jks' > gopeed_source/ui/flutter/android/key.properties
-            echo storePassword='${{ secrets.KEYSTORE_PASSWORD }}' >> gopeed_source/ui/flutter/android/key.properties
-            echo keyAlias='${{ secrets.KEY_ALIAS }}' >> gopeed_source/ui/flutter/android/key.properties
-            echo keyPassword='${{ secrets.KEY_ALIAS_PASSWORD }}' >> gopeed_source/ui/flutter/android/key.properties
-          fi
-
+ 
       - name: Build go core aar
         working-directory: ./gopeed_source
         run: |
@@ -86,7 +75,7 @@ jobs:
           gomobile init
           mkdir -p ui/flutter/android/app/libs
           gomobile bind -tags nosqlite -ldflags="-w -s -checklinkname=0 -X github.com/GopeedLab/gopeed/pkg/base.Version=$VERSION" -o ui/flutter/android/app/libs/libgopeed.aar -target=android -androidapi 21 -javapkg="com.gopeed" github.com/GopeedLab/gopeed/bind/mobile
-
+ 
       # JDK 21 下，未显式配置 jvmTarget 的 Kotlin 任务默认对齐运行 JDK（=21），
       # 而各 Flutter 插件子项目的 Java 编译目标参差不齐（17、1.8 等），硬编码
       # 任何单一值都会造成一侧不一致。改为动态对齐：对每个 Kotlin 编译任务，
@@ -115,22 +104,65 @@ jobs:
           EOF
           echo "--- init script content ---"
           cat ~/.gradle/init.d/fix-jvm-target.gradle
-
+ 
+      # Gopeed 的 app/build.gradle.kts 不读 key.properties，签名逻辑：
+      #   - 环境变量 APK_KEY_PASSWORD / APK_STORE_PASSWORD 同时非空 → 用 release 签名
+      #   - 否则 → 回退 debug 签名（之前 debug 签名就是因此发生）
+      #   - keyAlias 硬编码为 "upload"，storeFile 硬编码为 android/app/upload-keystore.jks
+      # 因此这里：
+      #   1. keystore 解码后写到 gradle 硬编码的路径
+      #   2. 若别名不是 "upload"（别名存于 KEY_ALIAS secret），用 keytool 现场改名
+      - name: Decode and write keys
+        working-directory: ./gopeed_source
+        run: |
+          if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "::warning::KEYSTORE_BASE64 为空，将使用 debug 签名！"
+            exit 0
+          fi
+          KS="ui/flutter/android/app/upload-keystore.jks"
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 --decode > "$KS"
+          # 若别名已是 upload 则跳过改名；否则将 KEY_ALIAS 改名为 upload
+          if ! keytool -list -keystore "$KS" -alias upload \
+               -storepass "${{ secrets.KEYSTORE_PASSWORD }}" >/dev/null 2>&1; then
+            echo "alias 'upload' 不存在，将 ${{ secrets.KEY_ALIAS }} 改名为 upload"
+            keytool -changealias -keystore "$KS" \
+              -alias "${{ secrets.KEY_ALIAS }}" -destalias upload \
+              -storepass "${{ secrets.KEYSTORE_PASSWORD }}"
+          fi
+          echo "--- keystore aliases ---"
+          keytool -list -keystore "$KS" -storepass "${{ secrets.KEYSTORE_PASSWORD }}" | sed -n '1,10p'
+ 
       - name: Flutter build release apk
         # 仅编译arm64-v8a架构版本
         working-directory: ./gopeed_source/ui/flutter
+        env:
+          # gopeed gradle 通过 System.getenv 读取这两个变量；任一为空都会回退 debug 签名
+          APK_STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}   # keystore 密码
+          APK_KEY_PASSWORD: ${{ secrets.KEY_ALIAS_PASSWORD }}    # key 密码
         run: flutter build apk --release --target-platform=android-arm64 --split-per-abi --dart-define="UPDATE_CHANNEL=androidApk" --pub
-
+ 
       - name: Rename apk file
         working-directory: ./gopeed_source/ui/flutter
         run: |
           mv "./build/app/outputs/flutter-apk/app-arm64-v8a-release.apk" "./build/app/outputs/flutter-apk/gopeed-${{ env.BUILD_DATE }}.apk"
-
+ 
+      # 构建后自检：若证书出现 CN=Android Debug 则立即失败，防止 debug 签名包流入发布
+      - name: Verify apk signature
+        working-directory: ./gopeed_source/ui/flutter
+        run: |
+          APK="./build/app/outputs/flutter-apk/gopeed-${{ env.BUILD_DATE }}.apk"
+          APKSIGNER=$(ls "$ANDROID_SDK_ROOT"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs "$APK" | tee cert.txt
+          if grep -q "CN=Android Debug" cert.txt; then
+            echo "::error::APK 使用的是 debug 签名！请检查 KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS_PASSWORD secrets 是否配置齐全"
+            exit 1
+          fi
+ 
       - name: Erase keystore, encrypt package and create release
         uses: ./ci_source/.github/actions/erase_aes256pac_release/
         with:
           # 文件路径为基于github.workspace的绝对路径
-          P12_KEYSTORE_PATH: "./gopeed_source/ui/flutter/android/app/upload-keystore.jks ./gopeed_source/ui/flutter/android/key.properties"
+          P12_KEYSTORE_PATH: "./gopeed_source/ui/flutter/android/app/upload-keystore.jks"
           ZIP_AES256_PWD: ${{ secrets.ZIP_AES256_PWD }}
           BUILD_ARTIFACT_PATH: "./gopeed_source/ui/flutter/build/app/outputs/flutter-apk/gopeed-${{ env.BUILD_DATE }}.apk"
           RELEASE_TAG_NAME: "${{ env.BUILD_DATE }}-gopeed"
