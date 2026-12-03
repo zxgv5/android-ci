@@ -60,6 +60,11 @@ jobs:
       - name: Accept android sdk licenses
         run: yes | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager --licenses
  
+      - name: Install cmake 3.31.6 for audiotags
+        # audiotags 模块声明 cmake 版本为 3.31.6，AGP 只自动装了 3.22.1
+        # （被 nitro-modules 等声明触发），需显式安装避免 CXX1300
+        run: yes | ${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager "cmake;3.31.6"
+
       - name: Install dependencies
         working-directory: ./musicfree_source
         run: npm ci --prefer-offline --no-audit
