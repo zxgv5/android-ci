@@ -31,7 +31,10 @@ env:
  
 jobs:
   build:
-    runs-on: macos-latest   # public 仓库免费；guest 组件与 GPU bundle 必须有 Xcode
+    # 关键：macos-latest 目前默认 Xcode 26.6（iOS SDK 26.5），无法满足
+    # -miphoneos-version-min=27.0。Xcode 27 由专用 runner 镜像提供
+    # （运行 macOS 27，自带 iOS 27 SDK），标准尺寸、public 仓库免费
+    runs-on: xcode-27
     permissions: write-all
     steps:
       - name: Checkout source repo
@@ -66,20 +69,15 @@ jobs:
           cache: true
           cache-dependency-path: idroid_source/tools/fwprep/go.sum
  
-      # guest 组件与 GPU bundle 都以 -miphoneos-version-min=27.0 编译，
-      # 需要 Xcode 27+ 的 iOS 27 SDK，不能只依赖镜像默认 Xcode
-      - name: Setup xcode
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: latest-stable
- 
+      # xcode-27 镜像自带 Xcode 27（iOS 27 SDK）作为默认版本，
+      # 不再需要 setup-xcode 选版本；此步仅作探针，fail-fast
       - name: Verify ios sdk
         run: |
           xcodebuild -version
           SDKV="$(xcrun --sdk iphoneos --show-sdk-version)"
           echo "iPhoneOS SDK: $SDKV"
           if [ "${SDKV%%.*}" -lt 27 ]; then
-            echo "::error::iPhoneOS SDK $SDKV < 27：guest 组件与 GPU bundle 需要 Xcode 27+，请检查镜像或固定 xcode-version"
+            echo "::error::iPhoneOS SDK $SDKV < 27：guest 组件与 GPU bundle 需要 Xcode 27+，请改用 xcode-27 runner 镜像"
             exit 1
           fi
  
