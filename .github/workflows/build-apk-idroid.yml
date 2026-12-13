@@ -1,0 +1,219 @@
+name: build-apk-idroid
+ 
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'iDroid 源仓库的分支名/Tag/commit SHA（默认: main）'
+        required: false
+        default: 'main'
+        type: string
+      build_driver:
+        description: '是否构建 Turnip 驱动（Adreno 6xx/7xx 机型设备驱动低于 metal2vulkan 门槛时才需要；Mesa 交叉构建，实验性）'
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      source_ref:
+        required: false
+        default: 'main'
+        type: string
+      build_driver:
+        required: false
+        default: false
+        type: boolean
+    # 注意：被 workflow_call 调用时，调用方必须声明 secrets: inherit，
+    # 否则 KEYSTORE_BASE64 等 secrets 在本工作流内为空，重签步骤会失败
+ 
+env:
+  GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+ 
+jobs:
+  build:
+    runs-on: macos-latest   # public 仓库免费；guest 组件与 GPU bundle 必须有 Xcode
+    permissions: write-all
+    steps:
+      - name: Checkout source repo
+        uses: actions/checkout@main
+        with:
+          repository: tiann/iDroid
+          ref: ${{ inputs.source_ref || 'main' }}
+          path: idroid_source
+          fetch-depth: 0   # build-apk.sh 用 git describe 取版本号，需全历史
+ 
+      - name: Checkout ci source repo
+        uses: actions/checkout@main
+        with:
+          path: ci_source
+ 
+      - name: Generate timestamp
+        run: |
+          echo "BUILD_DATE=$(TZ=UTC-8 date +"%y.%m.%d-%H.%M.%S")" >> $GITHUB_ENV
+ 
+      - name: Setup java
+        # build-apk.sh 需要 javac 编 app 源码、keytool 生成上游 debug.keystore
+        uses: actions/setup-java@main
+        with:
+          distribution: "temurin"
+          java-version: "21"
+ 
+      - name: Setup go
+        # fwprep（固件准备工具，Go + cgo/NDK）由 build-apk.sh 内部自动编译
+        uses: actions/setup-go@main
+        with:
+          go-version-file: idroid_source/tools/fwprep/go.mod
+          cache: true
+          cache-dependency-path: idroid_source/tools/fwprep/go.sum
+ 
+      # guest 组件与 GPU bundle 都以 -miphoneos-version-min=27.0 编译，
+      # 需要 Xcode 27+ 的 iOS 27 SDK，不能只依赖镜像默认 Xcode
+      - name: Setup xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+ 
+      - name: Verify ios sdk
+        run: |
+          xcodebuild -version
+          SDKV="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iPhoneOS SDK: $SDKV"
+          if [ "${SDKV%%.*}" -lt 27 ]; then
+            echo "::error::iPhoneOS SDK $SDKV < 27：guest 组件与 GPU bundle 需要 Xcode 27+，请检查镜像或固定 xcode-version"
+            exit 1
+          fi
+ 
+      # macOS 镜像的 Android SDK 覆盖不稳定（build-tools/NDK 时有缺失），
+      # 用 setup-android 自装 cmdline-tools 后精确安装所需组件
+      - name: Setup android sdk
+        uses: android-actions/setup-android@v3
+ 
+      - name: Install android sdk components
+        run: |
+          : "${ANDROID_SDK_ROOT:?setup-android 未导出 ANDROID_SDK_ROOT}"
+          # build-apk.sh 用 GNU 的 `sort -V` 选 build-tools 版本，BSD sort 无此选项
+          brew install coreutils
+          echo "$(brew --prefix)/opt/coreutils/libexec/gnubin" >> $GITHUB_PATH
+          command -v ninja >/dev/null || brew install ninja
+          command -v cmake >/dev/null || brew install cmake
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+          echo "Installing ndk;29.0.14206865 platforms;android-36 build-tools;36.0.0 ..."
+          sdkmanager "ndk;29.0.14206865" "platforms;android-36" "build-tools;36.0.0" > /dev/null
+          ls "$ANDROID_SDK_ROOT/ndk"
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
+          echo "ANDROID_NDK=$ANDROID_SDK_ROOT/ndk/29.0.14206865" >> $GITHUB_ENV
+ 
+      - name: Setup rust
+        # GPU 栈（reims-vgpu）用工作副本 rust-toolchain.toml 钉住的带日期 nightly，
+        # 首次构建时 rustup 自动安装；这里只保证 rustup 存在
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+          rustup --version
+ 
+      # gpu/README.md：上游 APK workflow 同样在 runner 之间保留工作副本与
+      # target 目录（Rust 首次全量编译很慢），key 变化时重新克隆
+      - name: Cache gpu sources and rust toolchains
+        uses: actions/cache@main
+        with:
+          path: |
+            ./idroid_source/work/src
+            ~/.rustup
+            ~/.cargo
+          key: idroid-gpu-${{ hashFiles('idroid_source/gpu/sources.lock', 'idroid_source/gpu/patches/**') }}
+ 
+      - name: Decode and write keys
+        working-directory: ./idroid_source
+        run: |
+          if [ -z "${{ secrets.KEYSTORE_BASE64 }}" ]; then
+            echo "::error::KEYSTORE_BASE64 为空，无法重签"
+            exit 1
+          fi
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > idroid.keystore
+ 
+      # ikernel：CMake + Ninja + NDK 29；guest 组件：xcrun -sdk iphoneos clang
+      # -arch arm64e（iOS 27 SDK），build-apk.sh 会自动把这些产物打进 APK
+      - name: Build ikernel and guest components
+        working-directory: ./idroid_source
+        run: |
+          chmod +x scripts/*.sh
+          scripts/build.sh             # ikernel        → build/android/ikernel
+          scripts/build-camera.sh     # 相机          → build/camera/ISP.mediacapture
+          scripts/build-audio.sh       # 扬声器驱动    → build/guest-audio/iDroidAudio.driver
+          scripts/build-dns.sh         # DNS           → build/guest-dns
+          scripts/build-installer.sh   # .ipa 安装器   → build/guest-installer
+ 
+      # 克隆 reims-vgpu/metal2vulkan/libadrenotools/mesa 到 work/src 并应用补丁；
+      # 官方 README 要求在工作副本内补 aarch64-linux-android target，
+      # rust-toolchain.toml 钉的 nightly 会随之自动安装
+      - name: Fetch gpu sources and install rust target
+        working-directory: ./idroid_source
+        run: |
+          scripts/gpu-sources.sh
+          (cd work/src/reims-vgpu && rustup target add aarch64-linux-android)
+ 
+      # RVG_COMMITTED_METALLIBS=1：用工作副本里已提交的 metallib，跳过 Xcode 的
+      # metal 编译器——上游 APK workflow 同样如此设置（见 gpu/README.md）
+      - name: Build gpu stack
+        working-directory: ./idroid_source
+        run: |
+          RVG_COMMITTED_METALLIBS=1 scripts/build-gpu.sh
+          if [ "${{ inputs.build_driver }}" = "true" ]; then
+            # Turnip 驱动（实验性）：Mesa 交叉构建，依赖见 build-gpu.sh 头部注释
+            brew install meson flex bison glslang pkg-config
+            python3 -m pip install --break-system-packages mako packaging pyyaml
+            scripts/build-gpu.sh driver
+          fi
+ 
+      # aapt2/javac/d8 手工打包（无 Gradle），自动带上 ikernel、guest 组件、
+      # GPU host 与 Metal bundle、fwprep，用 build/debug.keystore 自签出
+      # idroid.apk 与未签名的 aligned.apk
+      - name: Build apk
+        working-directory: ./idroid_source
+        run: |
+          scripts/build-apk.sh
+          ls -l build/apk/
+ 
+      # 上游自签 keystore 为 alias=debug、pass=android、CN=iDroid debug，
+      # 对未签名的 aligned.apk 用自己的 keystore 重签
+      - name: Re-sign with release keystore
+        working-directory: ./idroid_source
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_ALIAS_PASSWORD: ${{ secrets.KEY_ALIAS_PASSWORD }}
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BT/apksigner" sign \
+            --ks idroid.keystore \
+            --ks-pass pass:"$KEYSTORE_PASSWORD" \
+            --key-pass pass:"$KEY_ALIAS_PASSWORD" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --out build/apk/idroid-release.apk \
+            build/apk/aligned.apk
+ 
+      - name: Verify apk signature
+        working-directory: ./idroid_source
+        run: |
+          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          "$BT/apksigner" verify --print-certs build/apk/idroid-release.apk | tee cert.txt
+          if grep -qE "CN=iDroid debug|CN=Android Debug" cert.txt; then
+            echo "::error::APK 未使用 release keystore 签名！"
+            exit 1
+          fi
+          echo "签名校验通过"
+ 
+      - name: Rename apk file
+        working-directory: ./idroid_source
+        run: |
+          mv ./build/apk/idroid-release.apk ./build/apk/idroid-${{ env.BUILD_DATE }}.apk
+ 
+      - name: Erase keystore, encrypt package and create release
+        uses: ./ci_source/.github/actions/erase_aes256pac_release/
+        with:
+          P12_KEYSTORE_PATH: "./idroid_source/idroid.keystore"
+          ZIP_AES256_PWD: ${{ secrets.ZIP_AES256_PWD }}
+          BUILD_ARTIFACT_PATH: "./idroid_source/build/apk/idroid-${{ env.BUILD_DATE }}.apk"
+          RELEASE_TAG_NAME: "${{ env.BUILD_DATE }}-idroid"
