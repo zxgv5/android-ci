@@ -31,9 +31,7 @@ env:
  
 jobs:
   build:
-    # 关键：macos-latest 目前默认 Xcode 26.6（iOS SDK 26.5），无法满足
-    # -miphoneos-version-min=27.0。Xcode 27 由专用 runner 镜像提供
-    # （运行 macOS 27，自带 iOS 27 SDK），标准尺寸、public 仓库免费
+    # iOS 27 SDK 由 xcode-27 专用镜像提供；标准尺寸、public 仓库免费
     runs-on: xcode-27
     permissions: write-all
     steps:
@@ -69,8 +67,6 @@ jobs:
           cache: true
           cache-dependency-path: idroid_source/tools/fwprep/go.sum
  
-      # xcode-27 镜像自带 Xcode 27（iOS 27 SDK）作为默认版本，
-      # 不再需要 setup-xcode 选版本；此步仅作探针，fail-fast
       - name: Verify ios sdk
         run: |
           xcodebuild -version
@@ -81,10 +77,13 @@ jobs:
             exit 1
           fi
  
-      # macOS 镜像的 Android SDK 覆盖不稳定（build-tools/NDK 时有缺失），
-      # 用 setup-android 自装 cmdline-tools 后精确安装所需组件
+      # v3 的默认 packages 含已被 Google 下架的 'tools' 包，必须显式覆盖；
+      # log-accepted-android-sdk-licenses=false 顺便压掉 MIPS 等许可全文刷屏
       - name: Setup android sdk
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+          log-accepted-android-sdk-licenses: false
  
       - name: Install android sdk components
         run: |
@@ -111,8 +110,6 @@ jobs:
           echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           rustup --version
  
-      # gpu/README.md：上游 APK workflow 同样在 runner 之间保留工作副本与
-      # target 目录（Rust 首次全量编译很慢），key 变化时重新克隆
       - name: Cache gpu sources and rust toolchains
         uses: actions/cache@main
         with:
@@ -131,8 +128,6 @@ jobs:
           fi
           echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > idroid.keystore
  
-      # ikernel：CMake + Ninja + NDK 29；guest 组件：xcrun -sdk iphoneos clang
-      # -arch arm64e（iOS 27 SDK），build-apk.sh 会自动把这些产物打进 APK
       - name: Build ikernel and guest components
         working-directory: ./idroid_source
         run: |
@@ -143,17 +138,12 @@ jobs:
           scripts/build-dns.sh         # DNS           → build/guest-dns
           scripts/build-installer.sh   # .ipa 安装器   → build/guest-installer
  
-      # 克隆 reims-vgpu/metal2vulkan/libadrenotools/mesa 到 work/src 并应用补丁；
-      # 官方 README 要求在工作副本内补 aarch64-linux-android target，
-      # rust-toolchain.toml 钉的 nightly 会随之自动安装
       - name: Fetch gpu sources and install rust target
         working-directory: ./idroid_source
         run: |
           scripts/gpu-sources.sh
           (cd work/src/reims-vgpu && rustup target add aarch64-linux-android)
  
-      # RVG_COMMITTED_METALLIBS=1：用工作副本里已提交的 metallib，跳过 Xcode 的
-      # metal 编译器——上游 APK workflow 同样如此设置（见 gpu/README.md）
       - name: Build gpu stack
         working-directory: ./idroid_source
         run: |
@@ -165,17 +155,12 @@ jobs:
             scripts/build-gpu.sh driver
           fi
  
-      # aapt2/javac/d8 手工打包（无 Gradle），自动带上 ikernel、guest 组件、
-      # GPU host 与 Metal bundle、fwprep，用 build/debug.keystore 自签出
-      # idroid.apk 与未签名的 aligned.apk
       - name: Build apk
         working-directory: ./idroid_source
         run: |
           scripts/build-apk.sh
           ls -l build/apk/
  
-      # 上游自签 keystore 为 alias=debug、pass=android、CN=iDroid debug，
-      # 对未签名的 aligned.apk 用自己的 keystore 重签
       - name: Re-sign with release keystore
         working-directory: ./idroid_source
         env:
