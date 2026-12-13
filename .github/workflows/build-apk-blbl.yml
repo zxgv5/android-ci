@@ -37,7 +37,8 @@ jobs:
       - name: Checkout source repo
         uses: actions/checkout@main
         with:
-          repository: cat3399/blbl
+          # repository: cat3399/blbl
+          repository: zxgv5/a-blbl
           ref: '${{ inputs.branch_name }}'
           path: blbl_source
           fetch-depth: 0
