@@ -2,6 +2,11 @@ name: build-apk-xhs-downloader
  
 on:
   workflow_dispatch:
+    inputs:
+      miuix_version:
+        description: "可选：覆盖 miuix 快照版本（如 0.9.5-<新哈希>-SNAPSHOT），留空则使用上游锁定的版本"
+        required: false
+        default: ""
   workflow_call:
  
 env:
@@ -40,24 +45,84 @@ jobs:
           java-version: "${{ env.JDK_VERSION }}"
           distribution: "${{ env.JDK_DISTRIBUTION }}"
  
-      # 上游 65811c1 起改用 GitHub Packages 上的 miuix 快照，
-      # settings.gradle 优先读 Gradle 属性 gpr.user / gpr.key，
-      # 写入 ~/.gradle/gradle.properties 即可覆盖默认的 GITHUB_ACTOR/GITHUB_TOKEN
+      # 上游 settings.gradle 优先读 Gradle 属性 gpr.user / gpr.key，
+      # 写入用户级 gradle.properties 即可生效；为空时直接报错，避免拖到依赖解析才失败
       - name: Configure GitHub Packages credentials for miuix snapshots
         env:
           GPR_USER: ${{ secrets.MIUIX_PACKAGES_USER }}
           GPR_KEY: ${{ secrets.MIUIX_PACKAGES_TOKEN }}
         run: |
           if [ -z "$GPR_USER" ] || [ -z "$GPR_KEY" ]; then
-            echo "::error::MIUIX_PACKAGES_USER 或 MIUIX_PACKAGES_TOKEN 为空，无法拉取 miuix 快照"
+            echo "::error::MIUIX_PACKAGES_USER 或 MIUIX_PACKAGES_TOKEN 为空"
             exit 1
           fi
           mkdir -p ~/.gradle
           printf 'gpr.user=%s\ngpr.key=%s\n' "$GPR_USER" "$GPR_KEY" > ~/.gradle/gradle.properties
           chmod 600 ~/.gradle/gradle.properties
  
-      # 上游 cac812f 把 compileSdk 升到 37.2；ubuntu 镜像不一定预装，先尝试安装。
-      # 失败不阻断：AGP 若能自动下载则无影响，若不能会在编译期给出准确的缺失包名
+      # Gradle 的 "Could not find" 无法区分"凭据无效"和"版本不存在"，
+      # 这里用同一组凭据直接请求同一 URL，提前给出明确原因；不输出令牌本身
+      - name: Verify GitHub Packages access to miuix snapshot
+        env:
+          GPR_USER: ${{ secrets.MIUIX_PACKAGES_USER }}
+          GPR_KEY: ${{ secrets.MIUIX_PACKAGES_TOKEN }}
+        run: |
+          BASE="https://maven.pkg.github.com/compose-miuix-ui/miuix/top/yukonga/miuix/kmp/miuix-ui-android"
+          META="$BASE/0.9.5-593e74a4-SNAPSHOT/maven-metadata.xml"
+          CODE=$(curl -s -o /tmp/meta.xml -w '%{http_code}' -u "$GPR_USER:$GPR_KEY" -H "User-Agent: ci-check" "$META")
+          echo "snapshot metadata HTTP: $CODE"
+ 
+          API="https://api.github.com/orgs/compose-miuix-ui/packages/maven/miuix-ui-android/versions?per_page=100"
+          API_CODE=$(curl -s -o /tmp/versions.json -w '%{http_code}' \
+            -H "Authorization: Bearer $GPR_KEY" \
+            -H "Accept: application/vnd.github+json" \
+            -H "User-Agent: ci-check" "$API")
+          echo "versions API HTTP: $API_CODE"
+          echo "--- 最近发布的版本（最多 30 个）---"
+          grep -o '"name": *"[^"]*"' /tmp/versions.json | head -30 || true
+ 
+          case "$CODE" in
+            200)
+              echo "::notice::凭据有效，且 0.9.5-593e74a4-SNAPSHOT 可访问"
+              ;;
+            401|403)
+              echo "::error::GitHub Packages 拒绝了凭据（HTTP $CODE）。请确认 MIUIX_PACKAGES_TOKEN 是 classic 令牌并勾选了 read:packages，MIUIX_PACKAGES_USER 是 GitHub 登录名。"
+              exit 1
+              ;;
+            404)
+              if [ "$API_CODE" = "200" ]; then
+                if grep -q '593e74a4' /tmp/versions.json; then
+                  echo "::error::版本列表里有 593e74a4，但凭据无法读取该包，请检查令牌的 read:packages 权限"
+                else
+                  echo "::error::凭据有效，但 0.9.5-593e74a4-SNAPSHOT 已不存在。请从上方列表选一个版本，用 workflow_dispatch 的 miuix_version 输入重新运行，或联系上游更新。"
+                fi
+              else
+                echo "::error::无法确认版本是否存在（API HTTP $API_CODE），请检查令牌类型与权限"
+              fi
+              exit 1
+              ;;
+            *)
+              echo "::warning::未预期的状态码 $CODE，继续尝试构建"
+              ;;
+          esac
+ 
+      # 仅在手动运行且填写了 miuix_version 时生效
+      - name: Override miuix snapshot version (optional)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.miuix_version != '' }}
+        working-directory: ./xhs_downloader_source
+        env:
+          MIUIX_VERSION: ${{ inputs.miuix_version }}
+        run: |
+          FILES=$(grep -rl "0.9.5-593e74a4-SNAPSHOT" --include="*.kts" --include="*.toml" --include="*.gradle" . || true)
+          if [ -z "$FILES" ]; then
+            echo "::warning::未找到 0.9.5-593e74a4-SNAPSHOT 的声明位置，跳过覆盖"
+            exit 0
+          fi
+          echo "将修改以下文件："
+          echo "$FILES"
+          sed -i "s/0\.9\.5-593e74a4-SNAPSHOT/${MIUIX_VERSION}/g" $FILES
+ 
+      # 上游 cac812f 把 compileSdk 升到 37.2；尽力安装，失败不阻断
       - name: Install Android SDK platform
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -91,11 +156,15 @@ jobs:
           }
           EOF
  
+      # 构建步骤同时把 GITHUB_ACTOR / GITHUB_TOKEN 覆盖为 PAT，
+      # 覆盖 settings.gradle 的回退读取路径，保证两条读取路径拿到的都是有效凭据
       - name: Build signed apk with init script
         working-directory: ./xhs_downloader_source
         env:
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          GITHUB_ACTOR: ${{ secrets.MIUIX_PACKAGES_USER }}
+          GITHUB_TOKEN: ${{ secrets.MIUIX_PACKAGES_TOKEN }}
         run: |
           chmod +x ./gradlew
           ./gradlew assembleRelease --no-daemon -I init.gradle
