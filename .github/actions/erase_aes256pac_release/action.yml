@@ -1,6 +1,6 @@
 name: 'Erase keystore zip with aes256 and release'
 description: '擦除签名用key，安装7zip，将构建生成物打包为.7z(启用aes256加密，及文件名加密)，并发布的可重用action'
-
+ 
 # 定义外部输入参数（必填）
 inputs:
   BUILD_ARTIFACT_PATH:
@@ -24,7 +24,7 @@ inputs:
     description: 'GitHub Release的Tag名'
     required: true
     type: string
-
+ 
 runs:
   using: "composite"  # 声明为复合步骤Action（支持多shell命令）
   steps:
@@ -41,14 +41,21 @@ runs:
           echo "❌ 私钥文件删除失败"
           exit 1
         fi
-
+ 
     - name: Install 7zip
       shell: bash
       run: |
         set -e
-        sudo apt-get update -y
-        sudo apt-get install -y --no-install-recommends p7zip-full
-
+        if [ "$RUNNER_OS" == "macOS" ]; then
+          # Homebrew 的 7zip（官方 7-Zip 移植）命令名为 7zz，
+          # 软链为 7z 以保持后续打包命令不变
+          brew install 7zip
+          ln -sf "$(brew --prefix 7zip)/bin/7zz" /usr/local/bin/7z
+        else
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends p7zip-full
+        fi
+ 
     - name: Create aes256 archive with filename encryption
       shell: bash
       working-directory: "${{ github.workspace }}"
@@ -75,7 +82,7 @@ runs:
           echo "❌ 压缩包生成失败"
           exit 1
         fi
-
+ 
     - name: Create github release
       uses: zxgv5/gh-ReleaseAction@master
       with:
