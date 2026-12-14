@@ -4,10 +4,16 @@ on:
   workflow_dispatch:
     inputs:
       miuix_version:
-        description: "可选：覆盖 miuix 快照版本（如 0.9.5-<新哈希>-SNAPSHOT），留空则使用上游锁定的版本"
+        description: "可选：指定 miuix 版本（如 0.9.5-301cdfcc-SNAPSHOT），留空则自动选择"
         required: false
         default: ""
   workflow_call:
+    inputs:
+      miuix_version:
+        description: "可选：指定 miuix 版本，留空则自动选择"
+        required: false
+        type: string
+        default: ""
  
 env:
   JDK_VERSION: '21'
@@ -46,7 +52,7 @@ jobs:
           distribution: "${{ env.JDK_DISTRIBUTION }}"
  
       # 上游 settings.gradle 优先读 Gradle 属性 gpr.user / gpr.key，
-      # 写入用户级 gradle.properties 即可生效；为空时直接报错，避免拖到依赖解析才失败
+      # 写入用户级 gradle.properties 即可生效；为空时直接报错
       - name: Configure GitHub Packages credentials for miuix snapshots
         env:
           GPR_USER: ${{ secrets.MIUIX_PACKAGES_USER }}
@@ -60,58 +66,100 @@ jobs:
           printf 'gpr.user=%s\ngpr.key=%s\n' "$GPR_USER" "$GPR_KEY" > ~/.gradle/gradle.properties
           chmod 600 ~/.gradle/gradle.properties
  
-      - name: Verify GitHub Packages access to miuix snapshot
+      # 上游锁定的快照（0.9.5-593e74a4-SNAPSHOT）已从 GitHub Packages 清理。
+      # 本步骤查询当前可用的版本列表，按以下优先级确定目标版本：
+      #   1) 手动输入的 miuix_version
+      #   2) 源码中锁定的版本（若仍可用）
+      #   3) 列表中最新发布的版本（并给出警告）
+      - name: Resolve miuix snapshot version
+        id: miuix
+        working-directory: ./xhs_downloader_source
         env:
           GPR_USER: ${{ secrets.MIUIX_PACKAGES_USER }}
           GPR_KEY: ${{ secrets.MIUIX_PACKAGES_TOKEN }}
+          MIUIX_VERSION_INPUT: ${{ inputs.miuix_version }}
         run: |
-          echo "--- token type / scopes ---"
-          curl -sI -H "Authorization: token $GPR_KEY" -H "User-Agent: ci-check" https://api.github.com/user \
-            | grep -iE '^(HTTP/|x-oauth-scopes:)' || true
-
           PKG="top.yukonga.miuix.kmp.miuix-ui-android"
           API="https://api.github.com/orgs/compose-miuix-ui/packages/maven/$PKG/versions?per_page=100"
-          API_CODE=$(curl -s -o /tmp/versions.json -w '%{http_code}' \
+          CODE=$(curl -s -o /tmp/versions.json -w '%{http_code}' \
             -H "Authorization: Bearer $GPR_KEY" \
             -H "Accept: application/vnd.github+json" \
             -H "User-Agent: ci-check" "$API")
-          echo "versions API HTTP: $API_CODE"
-          echo "--- 最近发布的版本（最多 20 个）---"
-          grep -o '"name": *"[^"]*"' /tmp/versions.json | head -20 || true
-
-          META="https://maven.pkg.github.com/compose-miuix-ui/miuix/top/yukonga/miuix/kmp/miuix-ui-android/0.9.5-593e74a4-SNAPSHOT/maven-metadata.xml"
-          META_CODE=$(curl -s -o /dev/null -w '%{http_code}' -u "$GPR_USER:$GPR_KEY" -H "User-Agent: ci-check" "$META")
-          echo "snapshot metadata HTTP: $META_CODE"
-
-          if [ "$API_CODE" != "200" ]; then
-            echo "::error::无法读取包版本列表（HTTP $API_CODE）。请看上方 token check 输出：没有 x-oauth-scopes 说明是 fine-grained 令牌，需要换成 classic 并勾选 read:packages。"
+          if [ "$CODE" != "200" ]; then
+            echo "::error::无法读取 miuix 版本列表（HTTP $CODE），请检查 MIUIX_PACKAGES_TOKEN / MIUIX_PACKAGES_USER"
             exit 1
           fi
-          if ! grep -q '593e74a4' /tmp/versions.json; then
-            echo "::error::凭据有效，但 0.9.5-593e74a4-SNAPSHOT 已不在版本列表中。请从上方列表选一个版本，用 workflow_dispatch 的 miuix_version 输入重跑。"
-            exit 1
-          fi
-          if [ "$META_CODE" != "200" ]; then
-            echo "::error::版本存在且凭据有效，但 Maven 仓库拒绝返回 metadata（HTTP $META_CODE）。请确认 MIUIX_PACKAGES_USER 填的是 GitHub 登录名。"
-            exit 1
-          fi
-          echo "::notice::凭据与版本均正常，可以构建"
+          jq -r '.[].name' /tmp/versions.json > /tmp/version_names.txt
+          echo "--- 当前可用版本 ---"
+          cat /tmp/version_names.txt
  
-      # 仅在手动运行且填写了 miuix_version 时生效
-      - name: Override miuix snapshot version (optional)
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.miuix_version != '' }}
+          # 源码中锁定的版本（形如 0.9.5-<8位哈希>-SNAPSHOT）
+          PINNED=$(grep -rhoE '0\.9\.[0-9]+-[0-9a-f]{8}-SNAPSHOT' \
+            --include='*.kts' --include='*.toml' --include='*.gradle' . | sort -u | head -1)
+          if [ -z "$PINNED" ]; then
+            echo "::warning::未在源码中找到 miuix 快照版本声明，无法自动替换"
+          else
+            echo "源码锁定版本: $PINNED"
+          fi
+ 
+          LATEST=$(head -1 /tmp/version_names.txt)
+ 
+          if [ -n "$MIUIX_VERSION_INPUT" ]; then
+            TARGET="$MIUIX_VERSION_INPUT"
+            if grep -qx "$TARGET" /tmp/version_names.txt; then
+              echo "使用手动指定的版本: $TARGET"
+              CHECK_META=1
+            else
+              echo "::warning::手动指定的 $TARGET 不在 GitHub Packages 版本列表中，将交给 Gradle 解析（可能是 Maven Central 正式版，也可能不存在）"
+              CHECK_META=0
+            fi
+          elif [ -n "$PINNED" ] && grep -qx "$PINNED" /tmp/version_names.txt; then
+            TARGET="$PINNED"
+            echo "源码锁定的版本仍可用: $TARGET"
+            CHECK_META=1
+          else
+            TARGET="$LATEST"
+            echo "::warning::源码锁定的 $PINNED 已不存在，自动改用最新版本 $TARGET；若编译报 Kotlin 错误，说明新版 API 与上游代码不兼容"
+            CHECK_META=1
+          fi
+ 
+          if [ "$CHECK_META" = "1" ]; then
+            META="https://maven.pkg.github.com/compose-miuix-ui/miuix/top/yukonga/miuix/kmp/miuix-ui-android/$TARGET/maven-metadata.xml"
+            META_CODE=$(curl -s -o /dev/null -w '%{http_code}' -u "$GPR_USER:$GPR_KEY" -H "User-Agent: ci-check" "$META")
+            echo "target metadata HTTP: $META_CODE"
+            if [ "$META_CODE" != "200" ]; then
+              echo "::error::目标版本 $TARGET 的 metadata 不可访问（HTTP $META_CODE）"
+              exit 1
+            fi
+          fi
+ 
+          echo "target=$TARGET" >> "$GITHUB_OUTPUT"
+          echo "pinned=$PINNED" >> "$GITHUB_OUTPUT"
+          echo "最终使用 miuix 版本: $TARGET"
+ 
+      - name: Apply miuix snapshot version
         working-directory: ./xhs_downloader_source
         env:
-          MIUIX_VERSION: ${{ inputs.miuix_version }}
+          PINNED: ${{ steps.miuix.outputs.pinned }}
+          TARGET: ${{ steps.miuix.outputs.target }}
         run: |
-          FILES=$(grep -rl "0.9.5-593e74a4-SNAPSHOT" --include="*.kts" --include="*.toml" --include="*.gradle" . || true)
-          if [ -z "$FILES" ]; then
-            echo "::warning::未找到 0.9.5-593e74a4-SNAPSHOT 的声明位置，跳过覆盖"
+          if [ -z "$PINNED" ]; then
+            echo "源码中未找到锁定版本，跳过替换"
             exit 0
           fi
-          echo "将修改以下文件："
+          if [ "$PINNED" = "$TARGET" ]; then
+            echo "锁定版本 $PINNED 无需修改"
+            exit 0
+          fi
+          FILES=$(grep -rl "$PINNED" --include='*.kts' --include='*.toml' --include='*.gradle' . || true)
+          if [ -z "$FILES" ]; then
+            echo "::warning::未找到包含 $PINNED 的文件，跳过替换"
+            exit 0
+          fi
+          echo "将 $PINNED 替换为 $TARGET，涉及文件："
           echo "$FILES"
-          sed -i "s/0\.9\.5-593e74a4-SNAPSHOT/${MIUIX_VERSION}/g" $FILES
+          ESCAPED_PINNED="${PINNED//./\\.}"
+          sed -i "s/${ESCAPED_PINNED}/$TARGET/g" $FILES
  
       # 上游 cac812f 把 compileSdk 升到 37.2；尽力安装，失败不阻断
       - name: Install Android SDK platform
@@ -147,8 +195,7 @@ jobs:
           }
           EOF
  
-      # 构建步骤同时把 GITHUB_ACTOR / GITHUB_TOKEN 覆盖为 PAT，
-      # 覆盖 settings.gradle 的回退读取路径，保证两条读取路径拿到的都是有效凭据
+      # GITHUB_ACTOR / GITHUB_TOKEN 覆盖为 PAT，覆盖 settings.gradle 的回退读取路径
       - name: Build signed apk with init script
         working-directory: ./xhs_downloader_source
         env:
