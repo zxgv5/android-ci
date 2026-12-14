@@ -60,51 +60,42 @@ jobs:
           printf 'gpr.user=%s\ngpr.key=%s\n' "$GPR_USER" "$GPR_KEY" > ~/.gradle/gradle.properties
           chmod 600 ~/.gradle/gradle.properties
  
-      # Gradle 的 "Could not find" 无法区分"凭据无效"和"版本不存在"，
-      # 这里用同一组凭据直接请求同一 URL，提前给出明确原因；不输出令牌本身
       - name: Verify GitHub Packages access to miuix snapshot
         env:
           GPR_USER: ${{ secrets.MIUIX_PACKAGES_USER }}
           GPR_KEY: ${{ secrets.MIUIX_PACKAGES_TOKEN }}
         run: |
-          BASE="https://maven.pkg.github.com/compose-miuix-ui/miuix/top/yukonga/miuix/kmp/miuix-ui-android"
-          META="$BASE/0.9.5-593e74a4-SNAPSHOT/maven-metadata.xml"
-          CODE=$(curl -s -o /tmp/meta.xml -w '%{http_code}' -u "$GPR_USER:$GPR_KEY" -H "User-Agent: ci-check" "$META")
-          echo "snapshot metadata HTTP: $CODE"
- 
-          API="https://api.github.com/orgs/compose-miuix-ui/packages/maven/miuix-ui-android/versions?per_page=100"
+          echo "--- token type / scopes ---"
+          curl -sI -H "Authorization: token $GPR_KEY" -H "User-Agent: ci-check" https://api.github.com/user \
+            | grep -iE '^(HTTP/|x-oauth-scopes:)' || true
+
+          PKG="top.yukonga.miuix.kmp.miuix-ui-android"
+          API="https://api.github.com/orgs/compose-miuix-ui/packages/maven/$PKG/versions?per_page=100"
           API_CODE=$(curl -s -o /tmp/versions.json -w '%{http_code}' \
             -H "Authorization: Bearer $GPR_KEY" \
             -H "Accept: application/vnd.github+json" \
             -H "User-Agent: ci-check" "$API")
           echo "versions API HTTP: $API_CODE"
-          echo "--- 最近发布的版本（最多 30 个）---"
-          grep -o '"name": *"[^"]*"' /tmp/versions.json | head -30 || true
- 
-          case "$CODE" in
-            200)
-              echo "::notice::凭据有效，且 0.9.5-593e74a4-SNAPSHOT 可访问"
-              ;;
-            401|403)
-              echo "::error::GitHub Packages 拒绝了凭据（HTTP $CODE）。请确认 MIUIX_PACKAGES_TOKEN 是 classic 令牌并勾选了 read:packages，MIUIX_PACKAGES_USER 是 GitHub 登录名。"
-              exit 1
-              ;;
-            404)
-              if [ "$API_CODE" = "200" ]; then
-                if grep -q '593e74a4' /tmp/versions.json; then
-                  echo "::error::版本列表里有 593e74a4，但凭据无法读取该包，请检查令牌的 read:packages 权限"
-                else
-                  echo "::error::凭据有效，但 0.9.5-593e74a4-SNAPSHOT 已不存在。请从上方列表选一个版本，用 workflow_dispatch 的 miuix_version 输入重新运行，或联系上游更新。"
-                fi
-              else
-                echo "::error::无法确认版本是否存在（API HTTP $API_CODE），请检查令牌类型与权限"
-              fi
-              exit 1
-              ;;
-            *)
-              echo "::warning::未预期的状态码 $CODE，继续尝试构建"
-              ;;
-          esac
+          echo "--- 最近发布的版本（最多 20 个）---"
+          grep -o '"name": *"[^"]*"' /tmp/versions.json | head -20 || true
+
+          META="https://maven.pkg.github.com/compose-miuix-ui/miuix/top/yukonga/miuix/kmp/miuix-ui-android/0.9.5-593e74a4-SNAPSHOT/maven-metadata.xml"
+          META_CODE=$(curl -s -o /dev/null -w '%{http_code}' -u "$GPR_USER:$GPR_KEY" -H "User-Agent: ci-check" "$META")
+          echo "snapshot metadata HTTP: $META_CODE"
+
+          if [ "$API_CODE" != "200" ]; then
+            echo "::error::无法读取包版本列表（HTTP $API_CODE）。请看上方 token check 输出：没有 x-oauth-scopes 说明是 fine-grained 令牌，需要换成 classic 并勾选 read:packages。"
+            exit 1
+          fi
+          if ! grep -q '593e74a4' /tmp/versions.json; then
+            echo "::error::凭据有效，但 0.9.5-593e74a4-SNAPSHOT 已不在版本列表中。请从上方列表选一个版本，用 workflow_dispatch 的 miuix_version 输入重跑。"
+            exit 1
+          fi
+          if [ "$META_CODE" != "200" ]; then
+            echo "::error::版本存在且凭据有效，但 Maven 仓库拒绝返回 metadata（HTTP $META_CODE）。请确认 MIUIX_PACKAGES_USER 填的是 GitHub 登录名。"
+            exit 1
+          fi
+          echo "::notice::凭据与版本均正常，可以构建"
  
       # 仅在手动运行且填写了 miuix_version 时生效
       - name: Override miuix snapshot version (optional)
