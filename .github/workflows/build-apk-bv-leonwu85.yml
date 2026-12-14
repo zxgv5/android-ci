@@ -1,5 +1,5 @@
 name: build-apk-bv-leonwu85
- 
+
 on:
   workflow_dispatch:
     inputs:
@@ -8,16 +8,16 @@ on:
         required: true
         default: 'feature-customisation-0001'
         type: string
- 
+
 env:
   JDK_VERSION: '22'
   ANDROID_COMPILE_SDK: '36'
   ANDROID_BUILD_TOOLS: '36.0.0'
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
- 
+
 permissions:
   contents: write
- 
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -28,7 +28,7 @@ jobs:
           rm -rf ~/.gradle/daemon/
           rm -rf ~/.android/build-cache/
           rm -rf .gradle
- 
+
       - name: Checkout source repo
         uses: actions/checkout@main
         with:
@@ -37,60 +37,114 @@ jobs:
           path: bv_source
           fetch-depth: 0
           submodules: recursive
- 
+
       - name: Checkout ci source repo
         uses: actions/checkout@main
         with:
           path: ci_source
- 
+
       - name: Generate timestamp
         run: |
           echo "BUILD_DATE=$(TZ=UTC-8 date +"%y.%m.%d-%H.%M.%S")" >> $GITHUB_ENV
- 
+
       - name: Setup java
         uses: actions/setup-java@main
         with:
           java-version: "${{ env.JDK_VERSION }}"
           distribution: "temurin"
- 
+
       - name: Setup python 3.12
         uses: actions/setup-python@main
         with:
           python-version: '3.12'
- 
+
       - name: Customize scripts
         run: |
           chmod +x "${{ github.workspace }}/ci_source/scripts/customize-bv-leonwu85.sh"
           "${{ github.workspace }}/ci_source/scripts/customize-bv-leonwu85.sh"
- 
-      - name: Decode keystore
+
+      # 上游提交在 gradle.properties 里写死了开发机上的 JDK 路径
+      # (org.gradle.java.home=/Users/leonwu/...)，Linux runner 上该路径不存在，
+      # Gradle 会报 "Java home supplied is invalid"。这里删掉该行，
+      # 让 Gradle 使用 setup-java 配置的 JAVA_HOME。
+      - name: Remove machine-specific Java home from gradle.properties
         working-directory: ./bv_source
         run: |
-          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > keystore.p12
-          cat << EOF > signing.properties
+          echo "--- 将移除的行 ---"
+          grep -n '^[[:space:]]*org\.gradle\.java\.home[[:space:]]*=' gradle.properties \
+            || echo "(没有 org.gradle.java.home，无需处理)"
+          sed -i '/^[[:space:]]*org\.gradle\.java\.home[[:space:]]*=/d' gradle.properties
+
+      - name: Decode keystore
+        working-directory: ./bv_source
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_ALIAS_PASSWORD: ${{ secrets.KEY_ALIAS_PASSWORD }}
+        run: |
+          umask 077
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > keystore.p12
+          chmod 600 keystore.p12
+          [ -s keystore.p12 ] || { echo "::error::keystore.p12 为空，请检查 KEYSTORE_BASE64"; exit 1; }
+          keytool -list -keystore keystore.p12 -storepass "$KEYSTORE_PASSWORD" > /dev/null 2>&1 \
+            || { echo "::error::keystore.p12 无法打开，请检查 KEYSTORE_BASE64 与 KEYSTORE_PASSWORD 是否匹配"; exit 1; }
+          cat > signing.properties << EOF
           keystore.path=keystore.p12
-          keystore.pwd=${{ secrets.KEYSTORE_PASSWORD }}
-          keystore.alias=${{ secrets.KEY_ALIAS }}
-          keystore.alias_pwd=${{ secrets.KEY_ALIAS_PASSWORD }}
+          keystore.pwd=$KEYSTORE_PASSWORD
+          keystore.alias=$KEY_ALIAS
+          keystore.alias_pwd=$KEY_ALIAS_PASSWORD
           EOF
- 
+          chmod 600 signing.properties
+
       - name: Build release apk
         working-directory: ./bv_source
         run: |
           chmod +x ./gradlew
           # 构建主应用的 release 变体（会生成所有 flavor 的 APK，包括 TV 和 Mobile）
-          ./gradlew :app:assembleRelease 
- 
+          ./gradlew :app:assembleRelease
+
       - name: Rename and move apk
         working-directory: ./bv_source
         run: |
           mkdir -p "${{ github.workspace }}/dist"
           mv "./app/build/outputs/apk/default/release/BV"*"release_default_universal.apk" "${{ github.workspace }}/dist/leonwu85bv-${{ env.BUILD_DATE }}.apk"
- 
+
+      # 构建已完成，签名不再需要；signing.properties 里是明文密码，构建后立即删除。
+      # keystore.p12 留给下一步复合 action 删除。
+      - name: Remove signing.properties after build
+        if: always()
+        working-directory: ./bv_source
+        run: |
+          if [ -f signing.properties ]; then
+            rm -f signing.properties
+            echo "signing.properties 已删除"
+          else
+            echo "signing.properties 不存在，跳过"
+          fi
+
       - name: Erase keystore, encrypt package and create release
         uses: ./ci_source/.github/actions/erase_aes256pac_release/
         with:
-          P12_KEYSTORE_PATH: "./bv_source/keystore/release.keystore"
+          P12_KEYSTORE_PATH: "./bv_source/keystore.p12"
           ZIP_AES256_PWD: ${{ secrets.ZIP_AES256_PWD }}
           BUILD_ARTIFACT_PATH: "./dist/leonwu85bv-${{ env.BUILD_DATE }}.apk"
           RELEASE_TAG_NAME: "${{ env.BUILD_DATE }}-leonwu85bv"
+
+      # 兜底：无论前面成功或失败，确认工作区没有残留的 keystore / signing.properties
+      - name: Final sweep of secret files
+        if: always()
+        run: |
+          LEFT=0
+          for f in \
+            "${{ github.workspace }}/bv_source/keystore.p12" \
+            "${{ github.workspace }}/bv_source/signing.properties"; do
+            if [ -e "$f" ]; then
+              echo "::warning::敏感文件仍存在，强制删除: $f"
+              rm -f "$f"
+              LEFT=1
+            fi
+          done
+          if [ "$LEFT" = "0" ]; then
+            echo "工作区中没有残留的 keystore / signing.properties"
+          fi
